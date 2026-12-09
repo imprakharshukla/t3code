@@ -4,7 +4,7 @@ import { groupIconFallbacks } from "@t3tools/client-runtime/state/project-groupi
 import type { ContextMenuSource } from "@t3tools/contracts";
 import { ChevronDownIcon, PlusIcon } from "lucide-react";
 import { msg, T, useGT, useMessages, Var } from "gt-react";
-import { memo } from "react";
+import { memo, type LiHTMLAttributes } from "react";
 
 import { cn } from "~/lib/utils";
 import { contextMenuSourceOf } from "../../contextMenuSource";
@@ -50,6 +50,8 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
     position: { x: number; y: number },
     source: ContextMenuSource,
   ) => void;
+  /** Section drag handlers and drop line for the folder's row. */
+  rootProps?: LiHTMLAttributes<HTMLLIElement>;
 }) {
   const gt = useGT();
   const m = useMessages();
@@ -74,7 +76,11 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
   return (
     <li
       data-testid="sidebar-project-folder"
-      className="group/project-folder relative mt-2 list-none first:mt-0"
+      {...props.rootProps}
+      className={cn(
+        "group/project-folder relative mt-2 list-none first:mt-0",
+        props.rootProps?.className,
+      )}
     >
       <button
         type="button"

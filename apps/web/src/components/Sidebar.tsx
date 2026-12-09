@@ -62,6 +62,7 @@ import { foldSearchQuery, rankMessageMatches } from "@t3tools/shared/paletteSear
 import { findForMessageMatch, openThreadFindOnQuery } from "./chat/threadFindStore";
 import {
   threadRuntimeCanArchive,
+  threadRuntimeIsActive,
   type EnvironmentThreadShell,
 } from "@t3tools/client-runtime/state/models";
 import {
@@ -326,6 +327,17 @@ import {
   SidebarProjectFolderHeader,
   sidebarFolderRowId,
 } from "./sidebar/SidebarProjectFolderHeader";
+import {
+  SidebarChildThreadRow,
+  SidebarNestToggle,
+  SidebarUserSectionHeading,
+  useSidebarSections,
+} from "./sidebar/SidebarSections";
+import {
+  collectChildThreads,
+  orderGroupFollowers,
+  planNestedFolderRows,
+} from "./sidebar/sidebarSections.logic";
 import {
   SidebarDragBoundary,
   SidebarSectionHeader,
@@ -615,7 +627,11 @@ function useSidebarThreads(input: {
   const projectFolders =
     folderGroups === null
       ? null
-      : groupSidebarThreadsByProject(folderGroups, activeThreads, keepEmpty).map((folder) => {
+      : groupSidebarThreadsByProject(folderGroups, activeThreads, keepEmpty).map((grouped) => {
+          const folder = {
+            ...grouped,
+            threads: orderGroupFollowers(grouped.threads, (thread) => thread.group?.id ?? null),
+          };
           const collapsed = !resolveProjectExpanded(
             projectExpandedById,
             sidebarFolderExpansionKeys(folder.group),
@@ -1247,6 +1263,20 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     routeThreadRef === null
       ? null
       : scopedThreadKey(resolveListedAncestorThreadRef(routeThreadRef, threads));
+  // Subagents and delegated tasks list under the thread that started them.
+  const childThreadsByParent = collectChildThreads(threads, {
+    keyOf: threadShellKey,
+    parentKeyOf: (thread) =>
+      thread.lineage.relationshipToParent === "subagent" && thread.lineage.parentThreadId !== null
+        ? scopedThreadKey(scopeThreadRef(thread.environmentId, thread.lineage.parentThreadId))
+        : thread.delegatedFrom != null &&
+            delegatedUnderParent.has(`${thread.environmentId}\u0000${thread.id}`)
+          ? scopedThreadKey(
+              scopeThreadRef(thread.delegatedFrom.environmentId, thread.delegatedFrom.threadId),
+            )
+          : null,
+  });
+  const [nestOverrides, setNestOverrides] = useState<ReadonlyMap<string, boolean>>(() => new Map());
   // The open draft's first send names its thread in place; a finalized draft reached by
   // navigation resolves through its redirect instead, and still reveals.
   const routeKeyInPlace = routeDraftThread?.promotedTo != null;
@@ -1381,6 +1411,12 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       openProjectSettings(projectGroup);
     },
   );
+  // An archived project keeps a folder for its active threads, below the rest.
+  const sectionFolderGroups =
+    scopedProjectGroups.length === 0
+      ? [...scopeGroups, ...projectGroups.filter((project) => project.archived)]
+      : scopedProjectGroups;
+  const sidebarSections = useSidebarSections(projectGroups);
   const startThreadInProjectFolder = useStableCallback((group: SidebarProjectSnapshot) => {
     if (isMobile) setOpenMobile(false);
     const [entry] = buildSidebarProjectPickerEntries({
@@ -1415,12 +1451,18 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                   ]
                 : []),
               { id: "project-settings", label: gt`Project settings`, icon: "settings" },
+              { ...sidebarSections.moveToSectionMenuItem(group.projectKey), separatorBefore: true },
             ],
             position,
             source,
           ),
         );
         if (clicked._tag === "Failure") return;
+        if (
+          clicked.value !== null &&
+          sidebarSections.handleMoveToSectionChoice(group.projectKey, clicked.value)
+        )
+          return;
         switch (clicked.value) {
           case "new-thread":
             startThreadInProjectFolder(group);
@@ -1485,12 +1527,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     delegatedUnderParent,
     routeRowThreadKey,
     departingThreadKey,
-    folderGroups: boringSidebarEnabled
-      ? scopedProjectGroups.length === 0
-        ? // An archived project keeps a folder for its active threads, below the rest.
-          [...scopeGroups, ...projectGroups.filter((project) => project.archived)]
-        : scopedProjectGroups
-      : null,
+    folderGroups: boringSidebarEnabled ? sidebarSections.visibleInOrder(sectionFolderGroups) : null,
     keepEmptyFolders: (group) =>
       scopedProjectGroups.length > 0 || (group.pinned && !group.archived),
   });
@@ -4008,6 +4045,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                       section: SidebarSection,
                       // The tree row of the project folder this row sits in.
                       folderRow?: string,
+                      // Set for a thread nested under another thread of its group.
+                      nested?: { readonly parentRowId: string; readonly last: boolean },
                     ) => {
                       const threadKey = scopedThreadKey(
                         scopeThreadRef(thread.environmentId, thread.id),
@@ -4015,15 +4054,16 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                       const isCard =
                         section === "active" || section === "pinned" || section === "working";
                       const outline = outlines.get(threadKey);
-                      const rowVariant = outline
-                        ? "outline"
-                        : folderRow
-                          ? folderRowsMultiline
-                            ? "folder-multiline"
-                            : "folder"
-                          : isCard
-                            ? "card"
-                            : "slim";
+                      const rowVariant =
+                        outline || nested
+                          ? "outline"
+                          : folderRow
+                            ? folderRowsMultiline
+                              ? "folder-multiline"
+                              : "folder"
+                            : isCard
+                              ? "card"
+                              : "slim";
                       return (
                         <MemoSortableThreadRow
                           key={threadKey}
@@ -4037,7 +4077,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                           thread={thread}
                           variant={rowVariant}
                           showsModelName={outline?.differences.model}
-                          lastInGroup={outline?.members.at(-1) === thread}
+                          lastInGroup={nested ? nested.last : outline?.members.at(-1) === thread}
                           followsGroupDrag={outline !== undefined && outline === draggedOutline}
                           dragInGroup={
                             dragState?.activeKey === threadKey && !isContextDrag
@@ -4049,6 +4089,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                           layout={outline?.differences.layout ?? rowLayout}
                           navigationParent={
                             outline?.id ??
+                            nested?.parentRowId ??
                             folderRow ??
                             (section === "working" || section === "snoozed" || section === "settled"
                               ? `shelf:${section}`
@@ -4243,7 +4284,71 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                         continue;
                       }
                       if (projectFolders !== null && item.marker === "active-placeholder") {
-                        for (const folder of projectFolders) {
+                        const folderByKey = new Map(
+                          projectFolders.map(
+                            (folder) => [folder.group.projectKey, folder] as const,
+                          ),
+                        );
+                        const renderFolderThreads = (
+                          folder: NonNullable<typeof projectFolders>[number],
+                          folderRow: string,
+                        ) => {
+                          for (const row of planNestedFolderRows(folder.threads, {
+                            keyOf: threadShellKey,
+                            groupIdOf: (thread) => thread.group?.id ?? null,
+                            childrenOf: childThreadsByParent,
+                            isRunning: (thread) =>
+                              threadRuntimeIsActive(thread.runtime) ||
+                              thread.remoteWorking === true,
+                            expandedOverrides: nestOverrides,
+                          })) {
+                            if (row.kind === "thread") {
+                              items.push(
+                                renderThreadRow(row.thread, "active", folderRow, row.nested),
+                              );
+                            } else if (row.kind === "toggle") {
+                              const { parentKey, expanded } = row;
+                              items.push(
+                                <SidebarNestToggle
+                                  key={`nest-toggle:${parentKey}`}
+                                  parentRowId={parentKey}
+                                  count={row.count}
+                                  running={row.running}
+                                  expanded={expanded}
+                                  onToggle={() =>
+                                    setNestOverrides((current) =>
+                                      new Map(current).set(parentKey, !expanded),
+                                    )
+                                  }
+                                />,
+                              );
+                            } else {
+                              const childRef = scopeThreadRef(
+                                row.thread.environmentId,
+                                row.thread.id,
+                              );
+                              const childKey = scopedThreadKey(childRef);
+                              items.push(
+                                <SidebarChildThreadRow
+                                  key={`child:${childKey}`}
+                                  rowId={childKey}
+                                  parentRowId={row.parentRowId}
+                                  title={row.thread.title}
+                                  depth={row.depth}
+                                  running={threadRuntimeIsActive(row.thread.runtime)}
+                                  active={routeThreadKey === childKey}
+                                  last={row.last}
+                                  onOpen={() => void navigateToThread(childRef)}
+                                />,
+                              );
+                            }
+                          }
+                        };
+                        const renderFolder = (
+                          folder: NonNullable<typeof projectFolders>[number],
+                          sectionId: string,
+                          index: number,
+                        ) => {
                           const folderRow = sidebarFolderRowId(folder.group.projectKey);
                           const showMore = !folder.collapsed && folder.hiddenThreads.length > 0;
                           items.push(
@@ -4255,11 +4360,14 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                               onToggle={toggleProjectFolder}
                               onNewThread={startThreadInProjectFolder}
                               onContextMenu={handleProjectFolderContextMenu}
+                              rootProps={sidebarSections.folderDragProps(
+                                folder.group.projectKey,
+                                sectionId,
+                                index,
+                              )}
                             />,
                           );
-                          for (const thread of folder.threads) {
-                            items.push(renderThreadRow(thread, "active", folderRow));
-                          }
+                          renderFolderThreads(folder, folderRow);
                           if (showMore || folder.canShowLess) {
                             items.push(
                               <li
@@ -4291,6 +4399,32 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                 </button>
                               </li>,
                             );
+                          }
+                        };
+                        const arrangedSections = sidebarSections.arrange(sectionFolderGroups);
+                        for (const section of arrangedSections) {
+                          // An empty Unsorted shows only while it is the one heading.
+                          if (
+                            section.name === null &&
+                            section.projects.length === 0 &&
+                            arrangedSections.length > 1
+                          )
+                            continue;
+                          items.push(
+                            <SidebarUserSectionHeading
+                              key={`user-section:${section.id}`}
+                              sections={sidebarSections}
+                              sectionId={section.id}
+                              label={section.name ?? gt({ context: "sidebar section" })`Unsorted`}
+                              count={section.projects.length}
+                              collapsed={section.collapsed}
+                            />,
+                          );
+                          if (section.collapsed) continue;
+                          for (const [index, group] of section.projects.entries()) {
+                            const folder = folderByKey.get(group.projectKey);
+                            if (folder === undefined) continue;
+                            renderFolder(folder, section.id, index);
                           }
                         }
                         continue;
